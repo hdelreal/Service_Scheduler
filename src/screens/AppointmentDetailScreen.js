@@ -9,7 +9,13 @@ import {
   Alert,
 } from 'react-native';
 import { useAppointments } from '../context/AppointmentContext';
-import { MASSAGE_TYPES, formatTime } from '../utils/timeSlots';
+import { useAuth } from '../context/AuthContext';
+import PaymentPanel from '../components/PaymentPanel';
+import RequestPanel from '../components/RequestPanel';
+import { confirm } from '../utils/confirm';
+import { isBookingAccepted, isRequestPending } from '../utils/requests';
+import { formatCost, getAppointmentService } from '../utils/services';
+import { formatTime } from '../utils/timeSlots';
 
 const PAYMENT_METHODS = [
   { id: 'cash', label: 'Cash', emoji: '💵' },
@@ -22,9 +28,14 @@ const PAYMENT_METHODS = [
 
 export default function AppointmentDetailScreen({ route, navigation }) {
   const { id } = route.params;
-  const { appointments, updateAppointment, removeAppointment } = useAppointments();
+  const { appointments, updateAppointment, cancelByStaff, requestRemoval } =
+    useAppointments();
+  const { user, isStaff } = useAuth();
 
-  const appointment = appointments.find((a) => a.id === id);
+  // Staff can open any booking; clients only their own.
+  const appointment = appointments.find(
+    (a) => a.id === id && (isStaff || (user && a.clientId === user.id))
+  );
 
   const [details, setDetails] = useState('');
   const [location, setLocation] = useState('');
@@ -37,7 +48,8 @@ export default function AppointmentDetailScreen({ route, navigation }) {
       setLocation(appointment.location || '');
       setPaymentMethod(appointment.paymentMethod || '');
     }
-  }, [appointment]);
+    // Not the whole appointment: a request must not discard unsaved edits.
+  }, [appointment?.id, appointment?.details, appointment?.location, appointment?.paymentMethod]);
 
   if (!appointment) {
     return (
@@ -47,8 +59,8 @@ export default function AppointmentDetailScreen({ route, navigation }) {
     );
   }
 
-  const massageType = MASSAGE_TYPES[appointment.type];
-  const endMin = appointment.startHour * 60 + appointment.startMin + massageType.duration;
+  const service = getAppointmentService(appointment);
+  const endMin = appointment.startHour * 60 + appointment.startMin + service.duration;
   const endHour = Math.floor(endMin / 60);
   const endMinRemainder = endMin % 60;
 
@@ -58,23 +70,24 @@ export default function AppointmentDetailScreen({ route, navigation }) {
     Alert.alert('Saved! ✅', 'Your appointment details have been updated.');
   };
 
-  const handleDelete = () => {
-    Alert.alert(
-      'Cancel Appointment',
-      'Are you sure you want to cancel this appointment?',
-      [
-        { text: 'Keep', style: 'cancel' },
-        {
-          text: 'Cancel Appointment',
-          style: 'destructive',
-          onPress: async () => {
-            await removeAppointment(id);
-            navigation.goBack();
-          },
-        },
-      ]
-    );
-  };
+  const handleDelete = () =>
+    confirm({
+      title: 'Cancel Appointment',
+      message: 'Are you sure you want to cancel this appointment?',
+      confirmText: 'Cancel Appointment',
+      onConfirm: async () => {
+        await cancelByStaff(id);
+        navigation.goBack();
+      },
+    });
+
+  const handleRequestRemoval = () =>
+    confirm({
+      title: 'Request Removal',
+      message: 'Ask the massager to remove this service? It stays booked until they approve.',
+      confirmText: 'Send Request',
+      onConfirm: () => requestRemoval(id),
+    });
 
   const updateField = (setter) => (value) => {
     setter(value);
@@ -95,9 +108,9 @@ export default function AppointmentDetailScreen({ route, navigation }) {
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
       {/* Header Card */}
-      <View style={[styles.headerCard, { borderLeftColor: massageType.color }]}>
-        <Text style={styles.headerEmoji}>{massageType.emoji}</Text>
-        <Text style={styles.headerTitle}>{massageType.name}</Text>
+      <View style={[styles.headerCard, { borderLeftColor: service.color }]}>
+        <Text style={styles.headerEmoji}>{service.emoji}</Text>
+        <Text style={styles.headerTitle}>{service.name}</Text>
         <View style={styles.headerRow}>
           <Text style={styles.headerInfo}>📅 {formatDate(appointment.date)}</Text>
         </View>
@@ -108,9 +121,20 @@ export default function AppointmentDetailScreen({ route, navigation }) {
           </Text>
         </View>
         <View style={styles.headerRow}>
-          <Text style={styles.headerInfo}>⏱ {massageType.duration} minutes</Text>
+          <Text style={styles.headerInfo}>⏱ {service.duration} minutes</Text>
         </View>
+        <View style={styles.headerRow}>
+          <Text style={styles.headerInfo}>💰 {formatCost(service.cost)}</Text>
+        </View>
+        {isStaff ? (
+          <View style={styles.headerRow}>
+            <Text style={styles.headerInfo}>👤 {appointment.clientName || 'Unknown client'}</Text>
+          </View>
+        ) : null}
       </View>
+
+      <RequestPanel appointment={appointment} onRemoved={() => navigation.goBack()} />
+      <PaymentPanel appointment={appointment} />
 
       {/* Details */}
       <Text style={styles.sectionLabel}>📝 Notes & Details</Text>
@@ -127,13 +151,25 @@ export default function AppointmentDetailScreen({ route, navigation }) {
 
       {/* Location */}
       <Text style={styles.sectionLabel}>📍 Location</Text>
-      <TextInput
-        style={styles.input}
-        value={location}
-        onChangeText={updateField(setLocation)}
-        placeholder="e.g. Serenity Spa, 123 Main St"
-        placeholderTextColor="#C4B5FD"
-      />
+      {appointment.place ? (
+        // Travel times were worked out for this address, so it can't be edited here.
+        <View style={styles.input}>
+          <Text style={styles.addressText}>{location}</Text>
+          <Text style={styles.addressHint}>
+            {isStaff
+              ? 'Only the client can ask to change the address.'
+              : 'Once accepted, use Change Service to change the address.'}
+          </Text>
+        </View>
+      ) : (
+        <TextInput
+          style={styles.input}
+          value={location}
+          onChangeText={updateField(setLocation)}
+          placeholder="e.g. Serenity Spa, 123 Main St"
+          placeholderTextColor="#C4B5FD"
+        />
+      )}
 
       {/* Payment Method */}
       <Text style={styles.sectionLabel}>💳 Payment Method</Text>
@@ -162,10 +198,29 @@ export default function AppointmentDetailScreen({ route, navigation }) {
         </TouchableOpacity>
       ) : null}
 
-      {/* Delete */}
-      <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete}>
-        <Text style={styles.deleteBtnText}>Cancel This Appointment</Text>
-      </TouchableOpacity>
+      {/* Staff cancel directly; clients need approval */}
+      {isStaff ? (
+        <TouchableOpacity style={styles.deleteBtn} onPress={handleDelete}>
+          <Text style={styles.deleteBtnText}>Cancel This Appointment</Text>
+        </TouchableOpacity>
+      ) : isBookingAccepted(appointment) && !isRequestPending(appointment) ? (
+        <>
+          <TouchableOpacity
+            style={styles.changeBtn}
+            onPress={() => navigation.navigate('Schedule', { changeId: id })}
+            accessibilityRole="button"
+          >
+            <Text style={styles.changeBtnText}>Change Service</Text>
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.deleteBtn}
+            onPress={handleRequestRemoval}
+            accessibilityRole="button"
+          >
+            <Text style={styles.deleteBtnText}>Remove Service</Text>
+          </TouchableOpacity>
+        </>
+      ) : null}
 
       <View style={{ height: 40 }} />
     </ScrollView>
@@ -221,6 +276,8 @@ const styles = StyleSheet.create({
     borderColor: '#E5E7EB',
     marginBottom: 16,
   },
+  addressText: { fontSize: 15, color: '#1E1B4B' },
+  addressHint: { fontSize: 12, color: '#6B7280', marginTop: 4 },
   paymentGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
@@ -252,6 +309,16 @@ const styles = StyleSheet.create({
     marginBottom: 12,
   },
   saveBtnText: { color: '#FFF', fontSize: 16, fontWeight: '700' },
+  changeBtn: {
+    backgroundColor: '#FFF',
+    borderRadius: 12,
+    paddingVertical: 14,
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: '#7C3AED',
+    marginBottom: 12,
+  },
+  changeBtnText: { color: '#7C3AED', fontSize: 15, fontWeight: '600' },
   deleteBtn: {
     backgroundColor: '#FFF',
     borderRadius: 12,

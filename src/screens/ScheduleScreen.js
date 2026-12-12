@@ -6,99 +6,137 @@ import {
   ScrollView,
   StyleSheet,
   Alert,
-  Platform,
 } from 'react-native';
 import { useAppointments } from '../context/AppointmentContext';
-import {
-  MASSAGE_TYPES,
-  generateTimeSlots,
-  hasConflict,
-  getUnavailableSlots,
-  formatTime,
-} from '../utils/timeSlots';
+import { useAuth } from '../context/AuthContext';
+import { useServices } from '../context/ServicesContext';
+import AddressPicker from '../components/AddressPicker';
+import AvailabilityCalendar from '../components/AvailabilityCalendar';
+import { describeBooking, getBusyAppointments } from '../utils/requests';
+import { formatCost, formatDuration, snapshotService } from '../utils/services';
+import { generateTimeSlots, isSlotAvailable } from '../utils/timeSlots';
+import { useTravelTimes } from '../utils/useTravelTimes';
 
 function generateId() {
   return Date.now().toString(36) + Math.random().toString(36).substr(2, 9);
 }
 
-function getNextDays(count) {
-  const days = [];
-  const today = new Date();
-  for (let i = 0; i < count; i++) {
-    const d = new Date(today);
-    d.setDate(today.getDate() + i);
-    days.push({
-      dateStr: d.toISOString().split('T')[0],
-      dayName: d.toLocaleDateString('en-US', { weekday: 'short' }),
-      dayNum: d.getDate(),
-      monthName: d.toLocaleDateString('en-US', { month: 'short' }),
-      isToday: i === 0,
-    });
-  }
-  return days;
-}
+export default function ScheduleScreen({ route, navigation }) {
+  const { appointments, addAppointment, requestChange } = useAppointments();
+  const { user, isClient, isStaff } = useAuth();
 
-export default function ScheduleScreen({ navigation }) {
-  const { appointments, addAppointment } = useAppointments();
+  const { services, servicesLoading } = useServices();
 
-  const [selectedType, setSelectedType] = useState(null);
+  // Set when the client is asking to change one of their bookings
+  const changeId = route.params?.changeId;
+  const changing = appointments.find((a) => a.id === changeId && a.clientId === user?.id);
+
+  // The booking being changed doesn't block its own new time
+  const busy = useMemo(
+    () => getBusyAppointments(appointments.filter((a) => a.id !== changeId)),
+    [appointments, changeId]
+  );
+
+  const [selectedId, setSelectedId] = useState(changing?.type ?? null);
+  const [place, setPlace] = useState(changing?.place ?? null);
   const [selectedDate, setSelectedDate] = useState(null);
   const [selectedSlot, setSelectedSlot] = useState(null);
 
-  const days = useMemo(() => getNextDays(14), []);
-  const timeSlots = useMemo(() => generateTimeSlots(), []);
+  const service = services.find((s) => s.id === selectedId);
+  const timeSlots = useMemo(
+    () => (service && selectedDate ? generateTimeSlots(service, selectedDate) : []),
+    [service, selectedDate]
+  );
 
-  const unavailableSlots = useMemo(() => {
-    if (!selectedDate) return new Set();
-    return getUnavailableSlots(appointments, selectedDate);
-  }, [appointments, selectedDate]);
+  const { travel, travelFailed, retryTravel } = useTravelTimes(place, selectedDate, busy);
+  const availableSlots = travel
+    ? timeSlots.filter((slot) =>
+        isSlotAvailable(service, busy, selectedDate, slot, travel)
+      )
+    : [];
 
-  const isSlotAvailable = (slot) => {
-    if (!selectedType || !selectedDate) return true;
-    const key = `${slot.hour}:${slot.min}`;
-    if (unavailableSlots.has(key)) return false;
-    return !hasConflict(
-      appointments,
-      selectedDate,
-      slot.hour,
-      slot.min,
-      MASSAGE_TYPES[selectedType].duration
+  // Travel is only looked up for the chosen day, so the calendar ignores it.
+  const isDayAvailable = (dateStr) =>
+    generateTimeSlots(service, dateStr).some((slot) =>
+      isSlotAvailable(service, busy, dateStr, slot)
     );
-  };
 
   const handleConfirm = async () => {
-    if (!selectedType || !selectedDate || !selectedSlot) {
-      Alert.alert('Missing Info', 'Please select a massage type, date, and time.');
+    if (!travel || !isSlotAvailable(service, busy, selectedDate, selectedSlot, travel)) {
+      setSelectedSlot(null);
+      Alert.alert('Time unavailable', 'That time is no longer available. Please pick another.');
       return;
     }
 
-    const appointment = {
-      id: generateId(),
-      type: selectedType,
+    const booking = {
+      type: service.id,
+      service: snapshotService(service),
       date: selectedDate,
       startHour: selectedSlot.hour,
       startMin: selectedSlot.min,
-      details: '',
-      location: '',
-      paymentMethod: '',
-      createdAt: new Date().toISOString(),
+      place,
+      location: place.address,
     };
 
-    await addAppointment(appointment);
-    Alert.alert(
-      'Booked! 🎉',
-      `${MASSAGE_TYPES[selectedType].name}\n${selectedDate} at ${selectedSlot.label}`,
-      [{ text: 'OK', onPress: () => navigation.goBack() }]
-    );
+    if (changing) {
+      await requestChange(changing.id, booking);
+      Alert.alert('Request sent', 'Your booking will change once the massager approves it.');
+    } else {
+      await addAppointment({
+        id: generateId(),
+        clientId: user.id,
+        clientName: user.name,
+        ...booking,
+        details: '',
+        paymentMethod: '',
+        createdAt: new Date().toISOString(),
+      });
+      Alert.alert(
+        'Booking sent',
+        `${describeBooking(booking)}\nWe will let you know when the massager answers.`
+      );
+    }
+    navigation.goBack();
   };
+
+  if (!isClient) {
+    return (
+      <View style={styles.lockedContainer}>
+        <Text style={styles.lockedEmoji}>🔒</Text>
+        <Text style={styles.lockedTitle}>
+          {isStaff ? 'Booking is for clients' : 'Sign in to book a massage'}
+        </Text>
+        <Text style={styles.lockedText}>
+          {isStaff
+            ? 'Go back to see the bookings your clients have made.'
+            : 'New appointments are unavailable until you sign in.'}
+        </Text>
+      </View>
+    );
+  }
+
+  if (changeId && !changing) {
+    return (
+      <View style={styles.lockedContainer}>
+        <Text style={styles.lockedText}>This booking is no longer available.</Text>
+      </View>
+    );
+  }
 
   return (
     <ScrollView style={styles.container} contentContainerStyle={styles.content}>
+      {changing ? (
+        <Text style={styles.travelNote}>
+          Current booking: {describeBooking(changing)}. It stays as it is until the massager
+          approves the change.
+        </Text>
+      ) : null}
+
       {/* Step 1: Massage Type */}
       <Text style={styles.stepLabel}>1. Choose massage type</Text>
       <View style={styles.typeRow}>
-        {Object.values(MASSAGE_TYPES).map((type) => {
-          const active = selectedType === type.id;
+        {services.map((type) => {
+          const active = selectedId === type.id;
           return (
             <TouchableOpacity
               key={type.id}
@@ -107,7 +145,8 @@ export default function ScheduleScreen({ navigation }) {
                 active && { borderColor: type.color, backgroundColor: type.color + '10' },
               ]}
               onPress={() => {
-                setSelectedType(type.id);
+                setSelectedId(type.id);
+                setSelectedDate(null);
                 setSelectedSlot(null);
               }}
               activeOpacity={0.7}
@@ -117,8 +156,7 @@ export default function ScheduleScreen({ navigation }) {
                 {type.name}
               </Text>
               <Text style={styles.typeDuration}>
-                {type.duration / 60} {type.duration / 60 === 1 ? 'hour' : 'hours'}{' '}
-                {type.duration % 60 > 0 ? `${type.duration % 60} min` : ''}
+                {formatDuration(type.duration)} · {formatCost(type.cost)}
               </Text>
               <Text style={styles.typeDesc} numberOfLines={2}>
                 {type.description}
@@ -128,45 +166,60 @@ export default function ScheduleScreen({ navigation }) {
         })}
       </View>
 
-      {/* Step 2: Date */}
-      <Text style={styles.stepLabel}>2. Pick a date</Text>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={styles.dateRow}
-      >
-        {days.map((day) => {
-          const active = selectedDate === day.dateStr;
-          return (
-            <TouchableOpacity
-              key={day.dateStr}
-              style={[styles.dateChip, active && styles.dateChipActive]}
-              onPress={() => {
-                setSelectedDate(day.dateStr);
-                setSelectedSlot(null);
-              }}
-            >
-              <Text style={[styles.dateDayName, active && styles.dateTextActive]}>
-                {day.isToday ? 'Today' : day.dayName}
-              </Text>
-              <Text style={[styles.dateDayNum, active && styles.dateTextActive]}>
-                {day.dayNum}
-              </Text>
-              <Text style={[styles.dateMonth, active && styles.dateTextActive]}>
-                {day.monthName}
-              </Text>
-            </TouchableOpacity>
-          );
-        })}
-      </ScrollView>
+      {!servicesLoading && services.length === 0 ? (
+        <Text style={styles.lockedText}>No services are available right now.</Text>
+      ) : null}
 
-      {/* Step 3: Time */}
-      {selectedDate && selectedType ? (
+      {/* Step 2: Address */}
+      {service ? (
         <>
-          <Text style={styles.stepLabel}>3. Select a time</Text>
+          <Text style={styles.stepLabel}>2. Where should we go?</Text>
+          <AddressPicker
+            place={place}
+            onChange={(newPlace) => {
+              setPlace(newPlace);
+              setSelectedSlot(null);
+            }}
+          />
+        </>
+      ) : null}
+
+      {/* Step 3: Date */}
+      {service && place ? (
+        <>
+          <Text style={styles.stepLabel}>3. Pick a date</Text>
+          <AvailabilityCalendar
+            key={service.id}
+            isAvailable={isDayAvailable}
+            selectedDate={selectedDate}
+            onPressDay={(dateStr) => {
+              setSelectedDate(dateStr);
+              setSelectedSlot(null);
+            }}
+          />
+        </>
+      ) : null}
+
+      {/* Step 4: Time */}
+      {service && place && selectedDate ? (
+        <>
+          <Text style={styles.stepLabel}>4. Select a time</Text>
+          {travelFailed ? (
+            <TouchableOpacity onPress={retryTravel} accessibilityRole="button">
+              <Text style={styles.travelError}>Could not check travel times. Tap to try again.</Text>
+            </TouchableOpacity>
+          ) : (
+            <Text style={styles.travelNote}>
+              {!travel
+                ? 'Checking travel times…'
+                : availableSlots.length === 0
+                ? 'No times left for this address on this day. Please pick another date.'
+                : 'Times allow for the drive between appointments.'}
+            </Text>
+          )}
           <View style={styles.slotGrid}>
-            {timeSlots.map((slot) => {
-              const available = isSlotAvailable(slot);
+            {(travel ? timeSlots : []).map((slot) => {
+              const available = availableSlots.includes(slot);
               const active =
                 selectedSlot &&
                 selectedSlot.hour === slot.hour &&
@@ -199,20 +252,26 @@ export default function ScheduleScreen({ navigation }) {
       ) : null}
 
       {/* Confirm */}
-      {selectedType && selectedDate && selectedSlot ? (
+      {service && place && selectedDate && selectedSlot ? (
         <View style={styles.summaryBox}>
           <Text style={styles.summaryTitle}>Your Selection</Text>
           <Text style={styles.summaryText}>
-            {MASSAGE_TYPES[selectedType].emoji} {MASSAGE_TYPES[selectedType].name}
+            {service.emoji} {service.name}
+          </Text>
+          <Text style={styles.summaryText}>
+            📍 {place.address}
           </Text>
           <Text style={styles.summaryText}>
             📅 {selectedDate} at {selectedSlot.label}
           </Text>
           <Text style={styles.summaryText}>
-            ⏱ {MASSAGE_TYPES[selectedType].duration} minutes
+            ⏱ {formatDuration(service.duration)}
           </Text>
+          <Text style={styles.summaryText}>💰 {formatCost(service.cost)}</Text>
           <TouchableOpacity style={styles.confirmBtn} onPress={handleConfirm}>
-            <Text style={styles.confirmText}>Confirm Booking</Text>
+            <Text style={styles.confirmText}>
+              {changing ? 'Send Change Request' : 'Confirm Booking'}
+            </Text>
           </TouchableOpacity>
         </View>
       ) : null}
@@ -232,9 +291,10 @@ const styles = StyleSheet.create({
     marginTop: 20,
     marginBottom: 12,
   },
-  typeRow: { flexDirection: 'row', gap: 12 },
+  typeRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 12 },
   typeCard: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: '45%',
     backgroundColor: '#FFF',
     borderRadius: 16,
     padding: 16,
@@ -246,22 +306,8 @@ const styles = StyleSheet.create({
   typeName: { fontSize: 14, fontWeight: '700', color: '#1E1B4B', textAlign: 'center' },
   typeDuration: { fontSize: 12, color: '#7C3AED', fontWeight: '600', marginTop: 4 },
   typeDesc: { fontSize: 11, color: '#9CA3AF', textAlign: 'center', marginTop: 6 },
-  dateRow: { paddingVertical: 4, gap: 8 },
-  dateChip: {
-    backgroundColor: '#FFF',
-    borderRadius: 14,
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    alignItems: 'center',
-    borderWidth: 2,
-    borderColor: '#E5E7EB',
-    minWidth: 68,
-  },
-  dateChipActive: { backgroundColor: '#7C3AED', borderColor: '#7C3AED' },
-  dateDayName: { fontSize: 12, color: '#6B7280', fontWeight: '600' },
-  dateDayNum: { fontSize: 20, fontWeight: '800', color: '#1E1B4B', marginVertical: 2 },
-  dateMonth: { fontSize: 11, color: '#9CA3AF' },
-  dateTextActive: { color: '#FFF' },
+  travelNote: { fontSize: 13, color: '#6B7280', marginBottom: 12 },
+  travelError: { fontSize: 13, color: '#DC2626', fontWeight: '600', marginBottom: 12 },
   slotGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   slotChip: {
     backgroundColor: '#FFF',
@@ -286,6 +332,16 @@ const styles = StyleSheet.create({
   },
   summaryTitle: { fontSize: 16, fontWeight: '700', color: '#7C3AED', marginBottom: 10 },
   summaryText: { fontSize: 14, color: '#374151', marginBottom: 4 },
+  lockedContainer: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 24,
+    backgroundColor: '#F8F7FF',
+  },
+  lockedEmoji: { fontSize: 56, marginBottom: 12 },
+  lockedTitle: { fontSize: 20, fontWeight: '800', color: '#1E1B4B', marginBottom: 8 },
+  lockedText: { fontSize: 14, color: '#6B7280', textAlign: 'center', lineHeight: 20 },
   confirmBtn: {
     backgroundColor: '#7C3AED',
     borderRadius: 12,
